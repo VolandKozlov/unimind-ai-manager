@@ -1,173 +1,109 @@
 # Instagram AI Agent
 
-Backend на Cloudflare Workers для Instagram Direct: Meta webhook принимает сообщения, D1 хранит историю и защищает от дублей, а OpenAI Responses API (или опционально Cloudflare Workers AI) формирует ответ. Для отправки используется только официальный Instagram Messaging API.
+Cloudflare Worker that answers Instagram Direct messages on behalf of Unimind.
 
-## Что реализовано
+## How it works
 
-- `GET /` и `GET /health` для проверки Worker.
-- `GET /webhook` для Meta webhook verification.
-- `POST /webhook` с HMAC SHA-256 проверкой сырого тела запроса.
-- Webhook после проверки подписи и дедупликации публикует событие в `instagram-message-queue`.
-- Queue consumer отдельно загружает историю, вызывает AI и отправляет ответ в Instagram.
-- D1-история, защита от повторных `messageId`, ограничение истории.
-- OpenAI Responses API с `gpt-4o-mini` по умолчанию и опциональный Cloudflare Workers AI.
-- Редактируемая база знаний из `knowledge.md`, подключённая как Text module.
-- Передача диалога человеку только по явным русским, украинским и английским фразам.
-- Разбиение длинных ответов и безопасная обработка ошибок.
+1. Meta sends a message to `POST /webhook`.
+2. The Worker verifies the signature and publishes the event to Cloudflare Queue.
+3. The queue consumer loads the conversation context from Cloudflare D1.
+4. OpenAI generates a reply using the system prompt and `knowledge.md`.
+5. The Worker sends the reply through the Instagram Send API.
 
-# Installation
+The agent acts as a Unimind manager and always replies in Ukrainian. When a user explicitly asks for a human manager, automatic replies for that conversation are stopped.
 
-Откройте PowerShell в каталоге проекта и выполните:
+## Public routes
+
+- `GET /` — basic Worker status.
+- `GET /health` — health check.
+- `GET /privacy` — Privacy Policy.
+- `GET /data-deletion` — data deletion instructions.
+
+## Local development
 
 ```powershell
 npm install
-```
-
-# Cloudflare login
-
-```powershell
-npx wrangler login
-npx wrangler whoami
-```
-
-# Create D1
-
-```powershell
-npx wrangler d1 create instagram-agent-db
-```
-
-Команда вернёт настоящий `database_id`. Откройте `wrangler.jsonc` и замените `<D1_DATABASE_ID>` этим значением. Не меняйте binding `DB` и имя базы `instagram-agent-db`.
-
-# Apply migrations locally
-
-```powershell
-npx wrangler d1 migrations apply instagram-agent-db --local
-```
-
-Команда применит все ещё не применённые миграции, включая `0002_queue_events.sql`. Миграция `0001_init.sql` не изменялась.
-
-# Apply migrations remotely
-
-```powershell
-npx wrangler d1 migrations apply instagram-agent-db --remote
-```
-
-Если `0001_init.sql` уже применена удалённо, Wrangler применит только новую `0002_queue_events.sql`.
-
-# Local environment
-
-Создайте локальный файл из примера и заполните его своими тестовыми значениями:
-
-```powershell
 Copy-Item .dev.vars.example .dev.vars
+npm run dev
 ```
 
-`.dev.vars` уже исключён из Git. Никогда не коммитьте этот файл. `INSTAGRAM_ACCOUNT_ID` — ID профессионального Instagram-аккаунта; он нужен для фильтрации собственных webhook-событий. Отправка сообщений через Instagram Login использует endpoint `/me/messages` и не подставляет этот ID в URL.
+Fill `.dev.vars` with local test values. Do not commit this file.
 
-# Secrets
+```text
+WEBHOOK_VERIFY_TOKEN=
+META_APP_SECRET=
+INSTAGRAM_ACCESS_TOKEN=
+INSTAGRAM_ACCOUNT_ID=
+OPENAI_API_KEY=
+```
 
-Добавьте production-секреты интерактивно:
+`INSTAGRAM_ACCOUNT_ID` is used to filter the account's own webhook events. It is not used in the Send API URL: Instagram Login messaging uses `https://graph.instagram.com/v26.0/me/messages` with an `Authorization: Bearer …` header.
+
+## Configuration
+
+The non-secret settings are in [wrangler.jsonc](./wrangler.jsonc):
+
+- `AI_PROVIDER`: `openai` by default.
+- `OPENAI_MODEL`: `gpt-4o-mini` by default.
+- `META_API_VERSION`: `v26.0`.
+- `MAX_HISTORY_MESSAGES`: number of messages retained as AI context.
+
+Set remote secrets manually when you are ready to deploy:
 
 ```powershell
 npx wrangler secret put WEBHOOK_VERIFY_TOKEN
 npx wrangler secret put META_APP_SECRET
 npx wrangler secret put INSTAGRAM_ACCESS_TOKEN
-```
-
-Для `INSTAGRAM_ACCOUNT_ID` можно добавить обычную переменную в `vars` файла `wrangler.jsonc`. Если вы не хотите хранить ID в репозитории, задайте его как secret:
-
-```powershell
-npx wrangler secret put INSTAGRAM_ACCOUNT_ID
-```
-
-OpenAI используется по умолчанию, поэтому добавьте API key:
-
-```powershell
 npx wrangler secret put OPENAI_API_KEY
 ```
 
-По умолчанию `OPENAI_MODEL = "gpt-4o-mini"`. Дополнительные настройки: `CF_AI_MODEL`, `OPENAI_MODEL`, `SYSTEM_PROMPT`, `MAX_HISTORY_MESSAGES`, `META_API_VERSION`. Секреты не помещайте в `wrangler.jsonc`.
+## AI knowledge
 
-# Development
+Edit [knowledge.md](./knowledge.md) to maintain the information available to the agent. It is imported into the system prompt automatically.
 
-После применения локальных миграций запустите Worker. Локальный Wrangler соединяет producer и consumer одной очереди автоматически:
+The current Unimind programme list is:
 
-```powershell
-npm run dev
-```
+- Sports Psychology
+- Psychology of Art
+- Neuropsychology
+- Body-Oriented Therapy
 
-Полезные проверки:
+Only add verified details to the knowledge base. The agent must not invent prices, timelines, availability, or conditions.
+
+## D1 and Queue
+
+The project uses the `instagram-agent-db` D1 database and the `instagram-message-queue` Queue. Do not modify `migrations/0001_init.sql`: it has already been applied remotely. An event is marked as processed only after its reply has been successfully sent.
+
+## Checks
 
 ```powershell
 npm run typecheck
 npm run test:run
 npm run check
+npx.cmd wrangler deploy --dry-run
 ```
 
-# Deploy
+The last two commands validate the Worker build and configuration without performing a real deploy.
 
-Убедитесь, что `<D1_DATABASE_ID>` заменён, удалённые миграции применены и secrets настроены:
+## Meta webhook
 
-```powershell
-npx wrangler deploy
-```
-
-После публикации callback URL будет иметь вид:
+Set the callback URL in Meta Developer Dashboard to:
 
 ```text
 https://<worker>.workers.dev/webhook
 ```
 
-Сам проект деплой автоматически не выполняет.
+The Verify Token must exactly match `WEBHOOK_VERIFY_TOKEN`. Complete the required Meta permissions and App Review before enabling the app for external users.
 
-## Meta / Instagram setup
-
-Названия экранов и доступные версии Meta API со временем меняются, поэтому сверяйтесь с актуальной документацией Meta. Общая последовательность:
-
-1. Подготовьте Instagram Professional account.
-2. Создайте Meta Developer App.
-3. Включите Instagram API и подходящий вариант Instagram Login.
-4. Настройте permissions, необходимые для Instagram messaging.
-5. Получите официальный Instagram access token.
-6. Получите Instagram account ID и задайте его как `INSTAGRAM_ACCOUNT_ID`.
-7. Укажите Callback URL `https://<worker>.workers.dev/webhook`.
-8. Укажите Verify Token, полностью совпадающий с `WEBHOOK_VERIFY_TOKEN`.
-9. Подпишите webhook на messaging events.
-10. Отправьте тестовое сообщение с разрешённого tester-аккаунта.
-11. Перед production-применением для сторонних пользователей пройдите требуемые Meta App Review и permissions.
-
-Версия API задаётся одной переменной `META_API_VERSION`, а endpoint централизован в `src/instagram.ts`.
-
-## Конфигурация AI
-
-По умолчанию используется OpenAI Responses API и модель `gpt-4o-mini`; запрос отправляется напрямую без тяжёлого SDK. Чтобы вернуться к Workers AI, задайте `AI_PROVIDER = "cloudflare"`. Модель Workers AI можно переопределить через `CF_AI_MODEL`.
-
-## База знаний
-
-Заполните [knowledge.md](./knowledge.md) реальными данными о компании, услугах, ценах и FAQ. Wrangler импортирует файл как Text module, а Worker добавляет его содержимое к system prompt при каждом запросе к AI. После изменения `knowledge.md` достаточно перезапустить локальный Worker или выполнить следующий deploy.
-
-## Human takeover
-
-При запросе оператора/менеджера Worker ставит `human_takeover = 1`, отвечает о передаче диалога и прекращает автоматические AI-ответы этому пользователю. Новые входящие сообщения по-прежнему сохраняются. Функции чтения и включения режима вынесены отдельно, поэтому позже можно безопасно добавить admin endpoint для возврата AI.
-
-## Queue processing
-
-Webhook не запускает AI напрямую. Он резервирует `messageId` в `queued_events` и отправляет типизированное событие через binding `INSTAGRAM_QUEUE`. Consumer обрабатывает сообщения последовательно, подтверждает успешные через `ack()` и запрашивает повтор через `retry()` при ошибке. В `processed_events` событие попадает только после успешной отправки ответа; отдельная таблица `queued_events` не позволяет повторным webhook создавать одинаковые задания.
-
-## Структура
+## Project structure
 
 ```text
-src/index.ts       HTTP-маршрутизация и Queue consumer
-src/webhook.ts     проверка подписи, parser, producer и обработка queue event
-src/database.ts    prepared D1-запросы
-src/ai.ts          AI providers и system prompt
-src/instagram.ts   официальный Send API
-src/types.ts       типы приложения
-src/utils.ts       разбиение сообщений и общие helpers
-knowledge.md       редактируемая база знаний компании
-migrations/        базовая схема D1 и очередь событий
-test/              unit tests
+src/index.ts        HTTP routes and Queue consumer
+src/webhook.ts      signature verification, producer, and event processing
+src/database.ts     D1 queries and idempotency
+src/ai.ts           AI providers and system prompt
+src/instagram.ts    Instagram Send API
+knowledge.md        editable Unimind knowledge base
+migrations/         D1 schema
+test/               tests
 ```
-#   u n i m i n d - a i - m a n a g e r  
- #   u n i m i n d - a i - m a n a g e r  
- 
